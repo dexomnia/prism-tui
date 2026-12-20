@@ -35,6 +35,10 @@ LOGO=$'\x1b[0m \x1b[0m \x1b[0m \x1b[0m \x1b[0m \x1b[0m \x1b[0m \x1b[0m \x1b[0m \
 TERROR='#fcb2a9'; TOK='#b5cb9f'; TACC='#f1ba6d'; TCREAM='#ecdfd3'
 # Public CurseForge API key (same one Prism Launcher ships with).
 CF_KEY='$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC'
+# Column headers for the aligned result lists and version pickers.
+LIST_HDR=$(printf '\033[38;2;138;130;122m%-40s %11s  %s\033[0m' 'Pack' 'Downloads' 'MC versions')
+VER_HDR=$(printf '\033[38;2;138;130;122m%-34s %-10s %-9s %-7s %-10s %9s\033[0m' 'Version' 'MC' 'Loaders' 'Type' 'Date' 'Size')
+strip_ansi() { sed 's/\x1b\[[0-9;]*m//g'; }
 LAST=""   # status line shown in the menu header after an action
 
 # cached <key> <ttl-seconds> <cmd...> — reuse fresh network output; fall back to stale
@@ -462,7 +466,7 @@ loader_latest() { # $1 loader key (fabric|quilt|neoforge|forge), $2 mc version (
 step_box() { gum style --border normal --padding "0 1" --border-foreground "$TACC" --foreground "$TCREAM" "$1"; }
 
 mr_search_fetch() { # $1 query, $2 mc version (opt), $3 loader (opt)
-  # -> title<TAB>downloads<TAB>project_id<TAB>mc-versions
+  # -> aligned colored row<TAB>project_id
   python3 - "${1-}" "${2-}" "${3-}" <<'PYEOF'
 import json, sys, urllib.parse, urllib.request
 query, mcver, loader = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -477,28 +481,42 @@ params = urllib.parse.urlencode({
     "facets": json.dumps(facets)})
 url = "https://api.modrinth.com/v2/search?" + params
 req = urllib.request.Request(url, headers={"User-Agent": "prism-tui/1.0"})
+B = "\x1b[1m"; C = "\x1b[38;2;236;223;211m"; G = "\x1b[38;2;241;186;109m"
+M = "\x1b[38;2;181;203;159m"; R = "\x1b[0m"
+def fit(s, n):
+    s = str(s)
+    return s if len(s) <= n else s[:n-1] + "…"
 for h in json.load(urllib.request.urlopen(req, timeout=15))["hits"]:
     allv = h.get("versions", [])
     show = [v for v in allv if v == mcver][:1] if mcver else allv[-3:]
     if not show:
         show = allv[-3:]
-    title = str(h["title"]).replace("\t", " ").replace("\n", " ")
-    print(f"{title}\t{h['downloads']:,}\t{h['project_id']}\t{','.join(show)}")
+    title = fit(str(h["title"]).replace("\t", " ").replace("\n", " "), 40)
+    vers = fit(",".join(show), 24)
+    disp = f"{B}{C}{title:<40}{R} {G}{h['downloads']:>11,}{R}  {M}{vers}{R}"
+    print(f"{disp}\t{h['project_id']}")
 PYEOF
 }
 
 modrinth_search() { # $1 query, $2 mc version (opt), $3 loader (opt); cached 10 min
   local q="${1-}" ver="${2-}" loader="${3-}" key
-  key="mr-search-$(printf '%s|%s|%s' "$q" "$ver" "$loader" | md5sum | cut -c1-16).tsv"
+  key="mr-search-v2-$(printf '%s|%s|%s' "$q" "$ver" "$loader" | md5sum | cut -c1-16).tsv"
   cached "$key" 600 mr_search_fetch "$q" "$ver" "$loader"
 }
 
-mr_versions_fetch() { # $1 project_id -> display fields + filename + url
+mr_versions_fetch() { # $1 project_id -> aligned colored row<TAB>filename<TAB>url
   python3 - "$1" <<'PYEOF'
 import json, sys, urllib.request
 pid = sys.argv[1]
 req = urllib.request.Request(f"https://api.modrinth.com/v2/project/{pid}/version",
                              headers={"User-Agent": "prism-tui/1.0"})
+B = "\x1b[1m"; C = "\x1b[38;2;236;223;211m"; G = "\x1b[38;2;241;186;109m"
+M = "\x1b[38;2;181;203;159m"; E = "\x1b[38;2;252;178;169m"
+D = "\x1b[38;2;138;130;122m"; R = "\x1b[0m"
+TCOL = {"release": M, "beta": G, "alpha": E}
+def fit(s, n):
+    s = str(s)
+    return s if len(s) <= n else s[:n-1] + "…"
 for v in json.load(urllib.request.urlopen(req, timeout=15))[:50]:
     files = v.get("files") or []
     f = next((x for x in files if x.get("primary")), files[0] if files else None)
@@ -507,19 +525,21 @@ for v in json.load(urllib.request.urlopen(req, timeout=15))[:50]:
     name = str(v.get("name") or v.get("version_number") or "?")
     vn = str(v.get("version_number") or "")
     label = name if name == vn else f"{name} ({vn})"
-    label = label.replace("\t", " ").replace("\n", " ")
-    mc = ",".join(v.get("game_versions", []))
-    loaders = ",".join(v.get("loaders", []))
-    typ = v.get("version_type", "")
+    label = fit(label.replace("\t", " ").replace("\n", " "), 34)
+    mc = fit(",".join(v.get("game_versions", [])), 10)
+    loaders = fit(",".join(v.get("loaders", [])), 9)
+    typ = str(v.get("version_type", ""))
     date = (v.get("date_published") or "")[:10]
     size = f.get("size") or 0
     sz = f"{size / 1048576:.1f} MB" if size else "?"
-    print(f"{label}\t{mc}\t{loaders}\t{typ}\t{date}\t{f['filename']}\t{f['url']}\t{sz}")
+    disp = (f"{B}{C}{label:<34}{R} {M}{mc:<10}{R} {G}{loaders:<9}{R} "
+            f"{TCOL.get(typ, D)}{fit(typ, 7):<7}{R} {D}{date:<10}{R} {D}{sz:>9}{R}")
+    print(f"{disp}\t{f['filename']}\t{f['url']}")
 PYEOF
 }
 
 modrinth_versions() { # $1 project_id (cached 10 min)
-  cached "mr-versions-$1.tsv" 600 mr_versions_fetch "$1"
+  cached "mr-versions-v3-$1.tsv" 600 mr_versions_fetch "$1"
 }
 
 modrinth_download() { # $1 url, $2 filename -> prints downloaded path
@@ -543,7 +563,7 @@ PYEOF
 }
 
 cf_search_fetch() { # $1 query (empty = popular), $2 mc version (opt), $3 loader type number (opt)
-  # -> title<TAB>downloads<TAB>mod_id<TAB>mc-versions
+  # -> aligned colored row<TAB>mod_id
   python3 - "$CF_KEY" "$1" "${2:-}" "${3:-}" <<'PYEOF'
 import json, re, sys, urllib.parse, urllib.request
 key, query, mcver, ltype = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -557,21 +577,28 @@ if ltype.isdigit():
 url = "https://api.curseforge.com/v1/mods/search?" + urllib.parse.urlencode(params)
 req = urllib.request.Request(url, headers={"x-api-key": key, "Accept": "application/json",
                                            "User-Agent": "prism-tui/1.0"})
+B = "\x1b[1m"; C = "\x1b[38;2;236;223;211m"; G = "\x1b[38;2;241;186;109m"
+M = "\x1b[38;2;181;203;159m"; R = "\x1b[0m"
+def fit(s, n):
+    s = str(s)
+    return s if len(s) <= n else s[:n-1] + "…"
 for m in json.load(urllib.request.urlopen(req, timeout=20)).get("data", []):
-    title = str(m.get("name", "?")).replace("\t", " ").replace("\n", " ")
+    title = fit(str(m.get("name", "?")).replace("\t", " ").replace("\n", " "), 40)
     vers = sorted({str(x.get("gameVersion", "")) for x in (m.get("latestFilesIndexes") or [])
                    if re.fullmatch(r"\d+\.\d+(\.\d+)?", str(x.get("gameVersion", "")))})
-    print(f"{title}\t{m.get('downloadCount', 0):,}\t{m['id']}\t{','.join(vers[-3:])}")
+    vtxt = fit(",".join(vers[-3:]), 24)
+    disp = f"{B}{C}{title:<40}{R} {G}{m.get('downloadCount', 0):>11,}{R}  {M}{vtxt}{R}"
+    print(f"{disp}\t{m['id']}")
 PYEOF
 }
 
 curseforge_search() { # $1 query, $2 mc version (opt), $3 loader type number (opt); cached 10 min
   local q="$1" ver="${2:-}" ltype="${3:-}" key
-  key="cf-search-$(printf '%s|%s|%s' "$q" "$ver" "$ltype" | md5sum | cut -c1-16).tsv"
+  key="cf-search-v2-$(printf '%s|%s|%s' "$q" "$ver" "$ltype" | md5sum | cut -c1-16).tsv"
   cached "$key" 600 cf_search_fetch "$q" "$ver" "$ltype"
 }
 
-cf_files_fetch() { # $1 mod_id -> label<TAB>mc<TAB>loaders<TAB>type<TAB>date<TAB>filename<TAB>modid:fileid<TAB>size
+cf_files_fetch() { # $1 mod_id -> aligned colored row<TAB>filename<TAB>modid:fileid
   python3 - "$CF_KEY" "$1" <<'PYEOF'
 import json, re, sys, urllib.request
 key, modid = sys.argv[1], sys.argv[2]
@@ -580,7 +607,14 @@ req = urllib.request.Request(f"https://api.curseforge.com/v1/mods/{modid}/files?
                                       "User-Agent": "prism-tui/1.0"})
 files = json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
 files.sort(key=lambda f: f.get("fileDate", ""), reverse=True)
+B = "\x1b[1m"; C = "\x1b[38;2;236;223;211m"; G = "\x1b[38;2;241;186;109m"
+M = "\x1b[38;2;181;203;159m"; E = "\x1b[38;2;252;178;169m"
+D = "\x1b[38;2;138;130;122m"; R = "\x1b[0m"
+TCOL = {"release": M, "beta": G, "alpha": E}
 types = {1: "release", 2: "beta", 3: "alpha"}
+def fit(s, n):
+    s = str(s)
+    return s if len(s) <= n else s[:n-1] + "…"
 for f in files:
     fn = str(f.get("fileName") or "")
     if not fn.lower().endswith((".zip", ".mrpack")):
@@ -588,17 +622,20 @@ for f in files:
     gv = [str(g) for g in (f.get("gameVersions") or [])]
     mc = [g for g in gv if re.fullmatch(r"\d+\.\d+(\.\d+)?", g)]
     loaders = [g for g in gv if not re.fullmatch(r"\d+\.\d+(\.\d+)?", g)]
-    label = str(f.get("displayName") or fn).replace("\t", " ").replace("\n", " ")
+    label = fit(str(f.get("displayName") or fn).replace("\t", " ").replace("\n", " "), 34)
     size = f.get("fileLength") or 0
     sz = f"{size / 1048576:.1f} MB" if size else "?"
     typ = types.get(f.get("releaseType"), "?")
     date = (f.get("fileDate") or "")[:10]
-    print(f"{label}\t{','.join(mc[:3])}\t{','.join(loaders[:3])}\t{typ}\t{date}\t{fn}\t{modid}:{f['id']}\t{sz}")
+    disp = (f"{B}{C}{label:<34}{R} {M}{fit(','.join(mc[:3]), 10):<10}{R} "
+            f"{G}{fit(','.join(loaders[:3]), 9):<9}{R} "
+            f"{TCOL.get(typ, D)}{fit(typ, 7):<7}{R} {D}{date:<10}{R} {D}{sz:>9}{R}")
+    print(f"{disp}\t{fn}\t{modid}:{f['id']}")
 PYEOF
 }
 
 curseforge_versions() { # $1 mod_id (cached 10 min)
-  cached "cf-versions-$1.tsv" 600 cf_files_fetch "$1"
+  cached "cf-versions-v3-$1.tsv" 600 cf_files_fetch "$1"
 }
 
 cf_download_fetch() { # $1 mod_id, $2 file_id, $3 filename -> prints downloaded path
@@ -651,15 +688,16 @@ add_wizard() {
       while true; do
         step_box "MODRINTH — modpacks · filters: MC ${mr_ver:-any} · ${mr_loader:-any loader}"
         results=$(modrinth_search "$query" "$mr_ver" "$mr_loader") || true
-        pick=$( { printf '[ Search Modrinth modpacks… ]\t\t__search__\t\n'
-                  printf '[ Filter: Minecraft version… (now: %s) ]\t\t__ver__\t\n' "${mr_ver:-any}"
-                  printf '[ Filter: Mod loader… (now: %s) ]\t\t__loader__\t\n' "${mr_loader:-any}"
-                  printf '[ Clear filters ]\t\t__clear__\t\n'
+        pick=$( { printf '[ Search Modrinth modpacks… ]\t__search__\n'
+                  printf '[ Filter: Minecraft version… (now: %s) ]\t__ver__\n' "${mr_ver:-any}"
+                  printf '[ Filter: Mod loader… (now: %s) ]\t__loader__\n' "${mr_loader:-any}"
+                  printf '[ Clear filters ]\t__clear__\n'
                   [ -n "$results" ] && printf '%s\n' "$results"; } \
-              | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
-              --prompt='modrinth> ' --header='Recommended · Downloads · MC versions · ENTER select · ESC cancel') || return 0
+              | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
+              --prompt='modrinth> ' \
+              --header="$LIST_HDR"$'\n''Recommended · type to filter · ENTER select · ESC cancel') || return 0
         [ -n "$pick" ] || return 0
-        case "$(printf '%s' "$pick" | cut -f3)" in
+        case "$(printf '%s' "$pick" | cut -f2)" in
           __ver__)
             sel=$( { echo 'Any version'; versions_list | cut -f1; } \
                  | fzf --reverse --no-mouse --prompt='MC version> ' \
@@ -687,21 +725,21 @@ add_wizard() {
           query=""
           continue
         fi
-        pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+        pick=$(printf '%s\n' "$results" | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
               --prompt='modrinth> ' \
-              --header="Pack · Downloads · MC versions${query:+ · '$query'}${mr_ver:+ · MC $mr_ver}${mr_loader:+ · $mr_loader} · ENTER select · ESC back") || { query=""; continue; }
+              --header="$LIST_HDR"$'\n'"Results${query:+ · '$query'}${mr_ver:+ · MC $mr_ver}${mr_loader:+ · $mr_loader} · ENTER select · ESC back") || { query=""; continue; }
         [ -n "$pick" ] || { query=""; continue; }
-        pid=$(printf '%s' "$pick" | cut -f3)
+        pid=$(printf '%s' "$pick" | cut -f2)
         break
       done
       step_box "MODRINTH — choose version (newest first)"
       results=$(modrinth_versions "$pid") || true
       [ -n "$results" ] || { pause_err "no downloadable versions found for this modpack"; return 1; }
-      pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,3,4,5,8 --reverse --no-mouse \
-            --prompt='version> ' --header='Version · MC · Loaders · Type · Date · Size · ENTER download') || return 0
+      pick=$(printf '%s\n' "$results" | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
+            --prompt='version> ' --header="$VER_HDR"$'\n''Choose a version · ENTER download · ESC cancel') || return 0
       [ -n "$pick" ] || return 0
-      fname=$(printf '%s' "$pick" | cut -f6)
-      url=$(printf '%s' "$pick" | cut -f7)
+      fname=$(printf '%s' "$pick" | cut -f2)
+      url=$(printf '%s' "$pick" | cut -f3)
       path=$(gum spin --spinner dot --title "Downloading $fname" -- \
              "$0" --modrinth-download "$url" "$fname" 2>/dev/null) || { pause_err "download failed"; return 1; }
       nohup prismlauncher --import "$path" >/dev/null 2>&1 & disown 2>/dev/null || true
@@ -712,15 +750,16 @@ add_wizard() {
       while true; do
         step_box "CURSEFORGE — modpacks · filters: MC ${cf_ver:-any} · ${cf_loader:-any loader}"
         results=$(curseforge_search "$query" "$cf_ver" "$cf_ltype") || true
-        pick=$( { printf '[ Search CurseForge modpacks… ]\t\t__search__\t\n'
-                  printf '[ Filter: Minecraft version… (now: %s) ]\t\t__ver__\t\n' "${cf_ver:-any}"
-                  printf '[ Filter: Mod loader… (now: %s) ]\t\t__loader__\t\n' "${cf_loader:-any}"
-                  printf '[ Clear filters ]\t\t__clear__\t\n'
+        pick=$( { printf '[ Search CurseForge modpacks… ]\t__search__\n'
+                  printf '[ Filter: Minecraft version… (now: %s) ]\t__ver__\n' "${cf_ver:-any}"
+                  printf '[ Filter: Mod loader… (now: %s) ]\t__loader__\n' "${cf_loader:-any}"
+                  printf '[ Clear filters ]\t__clear__\n'
                   [ -n "$results" ] && printf '%s\n' "$results"; } \
-              | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
-              --prompt='curseforge> ' --header='Recommended · Downloads · MC versions · ENTER select · ESC cancel') || return 0
+              | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
+              --prompt='curseforge> ' \
+              --header="$LIST_HDR"$'\n''Recommended · type to filter · ENTER select · ESC cancel') || return 0
         [ -n "$pick" ] || return 0
-        case "$(printf '%s' "$pick" | cut -f3)" in
+        case "$(printf '%s' "$pick" | cut -f2)" in
           __ver__)
             sel=$( { echo 'Any version'; versions_list | cut -f1; } \
                  | fzf --reverse --no-mouse --prompt='MC version> ' \
@@ -754,21 +793,21 @@ add_wizard() {
           query=""
           continue
         fi
-        pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+        pick=$(printf '%s\n' "$results" | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
               --prompt='curseforge> ' \
-              --header="Pack · Downloads · MC versions${query:+ · '$query'}${cf_ver:+ · MC $cf_ver}${cf_loader:+ · $cf_loader} · ENTER select · ESC back") || { query=""; continue; }
+              --header="$LIST_HDR"$'\n'"Results${query:+ · '$query'}${cf_ver:+ · MC $cf_ver}${cf_loader:+ · $cf_loader} · ENTER select · ESC back") || { query=""; continue; }
         [ -n "$pick" ] || { query=""; continue; }
-        pid=$(printf '%s' "$pick" | cut -f3)
+        pid=$(printf '%s' "$pick" | cut -f2)
         break
       done
       step_box "CURSEFORGE — choose version (newest first)"
       results=$(curseforge_versions "$pid") || true
       [ -n "$results" ] || { pause_err "no downloadable versions found for this modpack"; return 1; }
-      pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,3,4,5,8 --reverse --no-mouse \
-            --prompt='version> ' --header='Version · MC · Loaders · Type · Date · Size · ENTER download') || return 0
+      pick=$(printf '%s\n' "$results" | fzf --ansi --delimiter=$'\t' --with-nth=1 --nth=1 --reverse --no-mouse \
+            --prompt='version> ' --header="$VER_HDR"$'\n''Choose a version · ENTER download · ESC cancel') || return 0
       [ -n "$pick" ] || return 0
-      fname=$(printf '%s' "$pick" | cut -f6)
-      filekey=$(printf '%s' "$pick" | cut -f7)
+      fname=$(printf '%s' "$pick" | cut -f2)
+      filekey=$(printf '%s' "$pick" | cut -f3)
       path=$(gum spin --spinner dot --title "Downloading $fname" -- \
              "$0" --curseforge-download "${filekey%%:*}" "${filekey#*:}" "$fname" 2>/dev/null) || { pause_err "download failed"; return 1; }
       nohup prismlauncher --import "$path" >/dev/null 2>&1 & disown 2>/dev/null || true
@@ -895,11 +934,11 @@ case "${1:-}" in
     echo "created: $2"; exit 0 ;;
   --versions) versions_list | head -5; exit 0 ;;
   --loader-latest) loader_latest "${2:?usage: prism-tui --loader-latest <fabric|quilt|neoforge|forge> <mcver>}" "${3:?usage: prism-tui --loader-latest <kind> <mcver>}"; exit $? ;;
-  --modrinth-search) modrinth_search "${2-}" "${3-}" "${4-}"; exit $? ;;
-  --modrinth-versions) modrinth_versions "${2:?usage: prism-tui --modrinth-versions <project-id>}"; exit $? ;;
+  --modrinth-search) modrinth_search "${2-}" "${3-}" "${4-}" | strip_ansi; exit ${PIPESTATUS[0]} ;;
+  --modrinth-versions) modrinth_versions "${2:?usage: prism-tui --modrinth-versions <project-id>}" | strip_ansi; exit ${PIPESTATUS[0]} ;;
   --modrinth-download) modrinth_download "${2:?usage: prism-tui --modrinth-download <url> <filename>}" "${3:?usage: prism-tui --modrinth-download <url> <filename>}"; exit $? ;;
-  --curseforge-search) curseforge_search "${2-}" "${3-}" "${4-}"; exit $? ;;
-  --curseforge-versions) curseforge_versions "${2:?usage: prism-tui --curseforge-versions <mod-id>}"; exit $? ;;
+  --curseforge-search) curseforge_search "${2-}" "${3-}" "${4-}" | strip_ansi; exit ${PIPESTATUS[0]} ;;
+  --curseforge-versions) curseforge_versions "${2:?usage: prism-tui --curseforge-versions <mod-id>}" | strip_ansi; exit ${PIPESTATUS[0]} ;;
   --curseforge-download) cf_download_fetch "${2:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}" "${3:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}" "${4:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}"; exit $? ;;
   --settings-list) settings_rows; exit 0 ;;
   --accounts) accounts_op list; exit $? ;;
