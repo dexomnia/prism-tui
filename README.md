@@ -3,10 +3,22 @@
 Keyboard-first terminal control for [Prism Launcher](https://prismlauncher.org/).
 One bash script that drives `fzf`, `gum` and `python3`.
 
+The menu header shows the Prism Launcher logo as a small colored mark, with full
+24-bit color. This is its plain shape:
+
 ```
-    /\
-   /  \  --
-  /____\      prism-tui
+         ▄▄▄▄
+      ▄▀▀▀▀▀▀▀▀▄
+   ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+      ▀▀▀▀▀▀▀▀▀▀
+         ▀▀▀▀
+   prism-tui
 ```
 
 ## Features
