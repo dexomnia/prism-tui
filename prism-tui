@@ -19,7 +19,7 @@ DATA="$HOME/.local/share/PrismLauncher"
 CFG="$DATA/prismlauncher.cfg"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/prism-tui"
 mkdir -p "$CACHE" 2>/dev/null || true
-LOGO=$'   /\\\n  /__\\        !¡∷╎ᓭᒲ-ℸ⚍╎\n / /\\ \\\n/_/  \\_\\       terminal control // ryoku'
+LOGO=$'   /\\\n  /__\\        !¡∷╎ᓭᒲ-ℸ⚍╎\n / /\\ \\\n/_/  \\_\\       terminal control'
 TERROR='#fcb2a9'; TOK='#b5cb9f'; TACC='#f1ba6d'; TCREAM='#ecdfd3'
 # Public CurseForge API key (same one Prism Launcher ships with).
 CF_KEY='$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC'

@@ -7,7 +7,7 @@ One bash script that drives `fzf`, `gum` and `python3`.
    /\
   /__\        !¡∷╎ᓭᒲ-ℸ⚍╎
  / /\ \
-/_/  \_\       terminal control // ryoku
+/_/  \_\       terminal control
 ```
 
 ## Features
