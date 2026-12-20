@@ -4,10 +4,9 @@ Keyboard-first terminal control for [Prism Launcher](https://prismlauncher.org/)
 One bash script that drives `fzf`, `gum` and `python3`.
 
 ```
-   /\
-  /__\        !¡∷╎ᓭᒲ-ℸ⚍╎
- / /\ \
-/_/  \_\       terminal control
+    /\
+   /  \  --
+  /____\      prism-tui
 ```
 
 ## Features
