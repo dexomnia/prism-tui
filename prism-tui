@@ -1,0 +1,938 @@
+#!/usr/bin/env bash
+# prism-tui — keyboard-first Prism Launcher control.
+# ENTER launch · C-l log · C-o .minecraft · C-e edit instance.cfg · C-d delete · ESC quit
+# Pinned entries: [+] Add Instance · [A] Accounts · [=] Settings · [@] Prism GUI
+# Closing this terminal (or ESC) only exits the TUI — Prism and any running
+# game keep going (launches are detached). Re-enter: Super+Alt+P, or run
+# `prism-tui` again in any terminal.
+# Usage: prism-tui [name] | --list | --resolve <q> | --add-instance <name> [mcver] [loader-uid loader-version]
+#        --versions | --loader-latest <fabric|quilt|neoforge|forge> <mcver>
+#        --modrinth-search <q> [mcver] [loader] | --modrinth-versions <project-id>
+#        --modrinth-download <url> <filename> | --settings-list | --set <CfgKey> <value> | --clear-cache
+#        --curseforge-search <q> [mcver] [loader-type] | --curseforge-versions <mod-id> | --curseforge-download <mod-id> <file-id> <filename>
+#        --accounts | --account-add <name> | --account-use <name> | --account-remove <name>
+#        --version
+set -u
+VERSION="1.0.0"
+INST="$HOME/.local/share/PrismLauncher/instances"
+DATA="$HOME/.local/share/PrismLauncher"
+CFG="$DATA/prismlauncher.cfg"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/prism-tui"
+mkdir -p "$CACHE" 2>/dev/null || true
+LOGO=$'   /\\\n  /__\\        !¡∷╎ᓭᒲ-ℸ⚍╎\n / /\\ \\\n/_/  \\_\\       terminal control // ryoku'
+TERROR='#fcb2a9'; TOK='#b5cb9f'; TACC='#f1ba6d'; TCREAM='#ecdfd3'
+# Public CurseForge API key (same one Prism Launcher ships with).
+CF_KEY='$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC'
+LAST=""   # status line shown in the menu header after an action
+
+# cached <key> <ttl-seconds> <cmd...> — reuse fresh network output; fall back to stale
+cached() {
+  local key="$1" ttl="$2" f tmp; shift 2
+  f="$CACHE/$key"
+  if [ -s "$f" ] && [ $(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) )) -lt "$ttl" ]; then
+    cat "$f"; return 0
+  fi
+  tmp="$f.$$.tmp"
+  if "$@" >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    mv -f "$tmp" "$f"; cat "$f"; return 0
+  fi
+  rm -f "$tmp"
+  [ -s "$f" ] && { cat "$f"; return 0; }
+  return 1
+}
+
+rows() { # name<TAB>dir<TAB>mc-version<TAB>playtime<TAB>running<TAB>loader
+  python3 - "$INST" <<'PYEOF'
+import json, os, sys
+root = sys.argv[1]
+try:
+    dirs = [d for d in os.listdir(root)
+            if os.path.isfile(os.path.join(root, d, "instance.cfg"))]
+except FileNotFoundError:
+    sys.exit(0)
+# A game is running if a java process has this instance's path on its command line.
+cmds = []
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        comm = open(f"/proc/{pid}/comm").read().strip()
+        if comm not in ("java", "javaw"):
+            continue
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "ignore").replace("\0", " ")
+    except Exception:
+        continue
+    if "/instances/" in cmd and ("/bin/java" in cmd or "bin/javaw" in cmd or "net.minecraft" in cmd):
+        cmds.append(cmd)
+out = []
+for d in dirs:
+    cfg = os.path.join(root, d, "instance.cfg")
+    vals = {}
+    for line in open(cfg, encoding="utf-8", errors="ignore"):
+        if "=" in line:
+            k, v = line.rstrip("\r\n").split("=", 1)
+            vals[k] = v
+    name = vals.get("name", d)
+    try: played = int(vals.get("totalTimePlayed", "0"))
+    except ValueError: played = 0
+    try: last = int(vals.get("lastLaunchTime", "0"))
+    except ValueError: last = 0
+    ver, loader = "?", "Vanilla"
+    try:
+        pack = json.load(open(os.path.join(root, d, "mmc-pack.json")))
+        for c in pack.get("components", []):
+            uid = str(c.get("uid", ""))
+            if uid == "net.minecraft":
+                ver = str(c.get("version", "?"))
+            elif uid.startswith("net.fabricmc"): loader = "Fabric"
+            elif uid.startswith("net.quiltmc"): loader = "Quilt"
+            elif uid.startswith("net.neoforged"): loader = "NeoForge"
+            elif uid.startswith("net.minecraftforge"): loader = "Forge"
+    except Exception:
+        pass
+    mins = played // 60
+    play = f"{mins // 60}h{mins % 60:02d}m" if played >= 60 else (f"{mins}m" if played else "-")
+    running = any(f"/instances/{d}/" in c or f"/instances/{d} " in c for c in cmds)
+    nm = name if len(name) <= 39 else name[:38] + "…"
+    md = f"MC {ver}"
+    md = md if len(md) <= 11 else md[:10] + "…"
+    ld = loader if len(loader) <= 8 else loader[:8]
+    extra = "  < running" if running else ""
+    disp = f"{nm:<40} {md:<11} {ld:<9} {play:<6}{extra}"
+    safe_name = name.replace("\t", " ").replace("\n", " ")
+    out.append((last, played, safe_name.lower(), f"{disp}\t{safe_name}\t{d}"))
+for *_, line in sorted(out, key=lambda t: (-t[0], -t[1], t[2])):
+    print(line)
+PYEOF
+}
+
+menu_rows() {
+  printf '[+] Add Instance  -  create new\t__add__\t__add__\n'
+  printf '[A] Accounts      -  switch / add\t__accounts__\t__accounts__\n'
+  printf '[=] Settings      -  all settings\t__settings__\t__settings__\n'
+  printf '[@] Prism GUI     -  open window\t__gui__\t__gui__\n'
+  rows
+}
+
+launch() { nohup prismlauncher --launch "$1" >/dev/null 2>&1 & disown 2>/dev/null || true; }
+open_gui() { nohup prismlauncher >/dev/null 2>&1 & disown 2>/dev/null || true; }
+
+game_running() {
+  [ -n "$(python3 - <<'PYEOF'
+import os
+markers = ("net.minecraft.client", "BootstrapLauncher",
+           "fabricmc.loader.impl.launch", "quiltmc.loader.impl.launch")
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        comm = open(f"/proc/{pid}/comm").read().strip()
+        if comm not in ("java", "javaw"):
+            continue
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "ignore")
+    except Exception:
+        continue
+    if any(m in cmd for m in markers) or ("/instances/" in cmd and "--gameDir" in cmd):
+        print("running")
+        break
+PYEOF
+)" ]
+}
+
+create_instance() { # $1 name, $2 mc version, $3 loader uid (opt), $4 loader version (opt)
+  local name="$1" ver="${2:-1.21.1}" luid="${3:-}" lver="${4:-}"
+  case "$name" in */*|""|"."|"..") echo "prism-tui: bad instance name" >&2; return 1 ;; esac
+  [ ! -e "$INST/$name" ] || { echo "prism-tui: '$name' already exists" >&2; return 1; }
+  if [ -n "$luid" ]; then
+    case "$luid" in
+      net.fabricmc.fabric-loader|net.quiltmc.quilt-loader|net.neoforged|net.minecraftforge) ;;
+      *) echo "prism-tui: unknown loader '$luid'" >&2; return 1 ;;
+    esac
+    [ -n "$lver" ] || { echo "prism-tui: loader version required" >&2; return 1; }
+  fi
+  mkdir -p "$INST/$name/minecraft"
+  python3 - "$INST" "$name" "$ver" "$luid" "$lver" <<'PYEOF'
+import json, os, sys, uuid
+root, name, ver, luid, lver = sys.argv[1:6]
+# Minimal clean config: let Prism pick/download the right Java for this MC version
+# instead of inheriting another instance's Java override.
+cfg = ("[General]\n"
+       "AutomaticJava=true\n"
+       "ConfigVersion=1.3\n"
+       "InstanceType=OneSix\n"
+       f"name={name}\n"
+       f"uuid={uuid.uuid4()}\n")
+open(os.path.join(root, name, "instance.cfg"), "w", encoding="utf-8").write(cfg)
+components = [
+    {"cachedName": "LWJGL 3", "cachedVersion": "3.3.3", "dependencyOnly": True,
+     "uid": "org.lwjgl3", "version": "3.3.3"},
+    {"cachedName": "Minecraft", "cachedRequires": [{"suggests": "3.3.3", "uid": "org.lwjgl3"}],
+     "cachedVersion": ver, "important": True, "uid": "net.minecraft", "version": ver},
+]
+if luid:
+    disp = {"net.fabricmc.fabric-loader": "Fabric Loader",
+            "net.quiltmc.quilt-loader": "Quilt Loader",
+            "net.neoforged": "NeoForge",
+            "net.minecraftforge": "Forge"}[luid]
+    components.append({"cachedName": disp, "cachedVersion": lver, "version": lver, "uid": luid,
+                       "cachedRequires": [{"equals": ver, "uid": "net.minecraft"}]})
+json.dump({"components": components, "formatVersion": 1},
+          open(os.path.join(root, name, "mmc-pack.json"), "w"), indent=4)
+PYEOF
+}
+
+cfg_get() { grep -E "^$1=" "$CFG" 2>/dev/null | head -1 | cut -d= -f2-; }
+
+prism_pause() { # stop a running Prism GUI so edits are persisted; refuses while a game runs
+  WAS_RUNNING=""
+  if pgrep -x prismlauncher >/dev/null; then
+    if game_running; then
+      echo "Minecraft is running — close the game before changing Prism settings or accounts" >&2
+      return 1
+    fi
+    WAS_RUNNING=1
+    kill "$(pgrep -n prismlauncher)" 2>/dev/null
+    for i in $(seq 1 30); do pgrep -x prismlauncher >/dev/null || break; sleep 0.1; done
+    if pgrep -x prismlauncher >/dev/null; then
+      echo "Prism Launcher did not exit — nothing changed" >&2
+      WAS_RUNNING=""
+      return 1
+    fi
+  fi
+}
+
+prism_resume() {
+  [ -n "${WAS_RUNNING:-}" ] && open_gui
+  WAS_RUNNING=""
+}
+
+apply_cfg() { # $1 key, $2 value — restarts Prism if running so the edit sticks
+  local key="$1" val="$2"
+  [[ "$key" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || { echo "bad config key" >&2; return 1; }
+  case "$val" in *$'\n'*|*$'\r'*) echo "invalid value" >&2; return 1 ;; esac
+  case "$key" in
+    MaxMemAlloc|MinMemAlloc|PermGen|ConsoleMaxLines)
+      [[ "$val" =~ ^[0-9]+$ ]] || { echo "$key must be a number" >&2; return 1; } ;;
+  esac
+  prism_pause || return 1
+  python3 - "$CFG" "$key" "$val" <<'PYEOF' || { prism_resume; return 1; }
+import os, sys
+cfg, key, val = sys.argv[1:4]
+text = open(cfg, encoding="utf-8").read() if os.path.exists(cfg) else "[General]\n"
+lines = text.splitlines(keepends=True)
+for i, line in enumerate(lines):
+    if line.startswith(key + "="):
+        lines[i] = f"{key}={val}\n"
+        break
+else:
+    for i, line in enumerate(lines):
+        if line.strip() == "[General]":
+            lines.insert(i + 1, f"{key}={val}\n")
+            break
+    else:
+        lines.insert(0, f"[General]\n{key}={val}\n")
+tmp = cfg + ".prism-tui.tmp"
+open(tmp, "w", encoding="utf-8").write("".join(lines))
+os.replace(tmp, cfg)
+PYEOF
+  prism_resume
+  echo "set $key=$val"
+}
+
+accounts_op() { # $1 list|add|use|remove, $2 account name
+  python3 - "$DATA/accounts.json" "$1" "${2:-}" <<'PYEOF'
+import hashlib, json, os, re, sys, time, uuid
+path, op, name = sys.argv[1:4]
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except FileNotFoundError:
+    data = {"accounts": [], "formatVersion": 3}
+accounts = data.setdefault("accounts", [])
+
+def pname(a):
+    return str((a.get("profile") or {}).get("name", "?")).replace("\t", " ").replace("\n", " ")
+
+def save():
+    mode = (os.stat(path).st_mode & 0o777) if os.path.exists(path) else 0o600
+    tmp = path + ".prism-tui.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+def matches():
+    return [a for a in accounts if pname(a).lower() == name.lower()]
+
+if op == "list":
+    order = sorted(accounts, key=lambda a: (0 if a.get("active") else 1, pname(a).lower()))
+    for a in order:
+        act = "active" if a.get("active") else ""
+        print(f"{'*' if act else ' '}\t{pname(a)}\t{a.get('type', '?')}\t{act}")
+    sys.exit(0)
+
+if op == "add":
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", name):
+        fail("offline name must be 1-16 chars: letters, digits, underscore")
+    if matches():
+        fail(f"account '{name}' already exists")
+    h = bytearray(hashlib.md5(f"OfflinePlayer:{name}".encode()).digest())
+    h[6] = (h[6] & 0x0f) | 0x30
+    h[8] = (h[8] & 0x3f) | 0x80
+    acc = {
+        "entitlement": {"canPlayMinecraft": True, "ownsMinecraft": True},
+        "profile": {"id": bytes(h).hex(), "name": name},
+        "type": "Offline",
+        "ygg": {"extra": {"clientToken": uuid.uuid4().hex, "userName": name},
+                "iat": int(time.time())},
+    }
+    if not any(a.get("active") for a in accounts):
+        acc["active"] = True
+    accounts.append(acc)
+    save()
+    print(f"added offline account: {name}" + (" (active)" if acc.get("active") else ""))
+    sys.exit(0)
+
+if op in ("use", "remove"):
+    found = matches()
+    if not found:
+        fail(f"no account named '{name}'")
+    if len(found) > 1:
+        fail(f"multiple accounts named '{name}' — rename one in Prism first")
+    acc = found[0]
+    if op == "use":
+        for a in accounts:
+            a.pop("active", None)
+        acc["active"] = True
+        save()
+        print(f"active account: {pname(acc)}")
+        sys.exit(0)
+    if acc.get("active"):
+        fail("cannot remove the active account — switch to another account first")
+    accounts.remove(acc)
+    save()
+    print(f"removed account: {pname(acc)}")
+    sys.exit(0)
+
+fail(f"unknown account operation '{op}'")
+PYEOF
+}
+
+account_change() { # validates, stops Prism if needed, persists, restarts Prism
+  local op="$1" name="${2:-}" rc
+  case "$op" in
+    add) [[ "$name" =~ ^[A-Za-z0-9_]{1,16}$ ]] || { echo "offline name must be 1-16 chars: letters, digits, underscore" >&2; return 1; } ;;
+    use|remove) [ -n "$name" ] || { echo "account name required" >&2; return 1; } ;;
+    *) echo "bad account operation" >&2; return 1 ;;
+  esac
+  prism_pause || return 1
+  accounts_op "$op" "$name"; rc=$?
+  prism_resume
+  return $rc
+}
+
+accounts_menu() {
+  local list out key sel name active res newname
+  while true; do
+    list=$(accounts_op list 2>&1) || { pause_err "$list"; return; }
+    if [ -z "$list" ]; then
+      step_box "No accounts yet. Press C-n to add an offline account, or C-o to open Prism GUI and add Microsoft."
+      pause_err "no accounts found"
+      return
+    fi
+    out=$(printf '%s\n' "$list" | fzf --delimiter=$'\t' --with-nth=1,2,3,4 --reverse --no-mouse \
+          --prompt='accounts> ' \
+          --header="$LOGO"$'\nENTER set active · C-n add offline · C-d remove · C-o Prism GUI (add Microsoft) · ESC back' \
+          --expect=ctrl-n,ctrl-d,ctrl-o,esc) || return 0
+    key=$(printf '%s\n' "$out" | sed -n '1p')
+    sel=$(printf '%s\n' "$out" | sed -n '2p')
+    [ -n "$sel" ] || return 0
+    name=$(printf '%s' "$sel" | cut -f2)
+    active=$(printf '%s' "$sel" | cut -f4)
+    case "$key" in
+      esc) return 0 ;;
+      ctrl-o) open_gui; LAST="opened Prism GUI — Accounts → Add Microsoft"; return 0 ;;
+      ctrl-n)
+        newname=$(gum input --placeholder "Offline username (1-16: A-Z a-z 0-9 _)" --prompt="New offline account > ") || continue
+        [ -n "$newname" ] || continue
+        if res=$(account_change add "$newname" 2>&1); then LAST="$res"; else pause_err "$res"; fi ;;
+      ctrl-d)
+        if [ "$active" = "active" ]; then pause_err "cannot remove the active account — switch to another first"; continue; fi
+        if gum confirm --default=false "Remove account '$name'?"; then
+          if res=$(account_change remove "$name" 2>&1); then LAST="$res"; else pause_err "$res"; fi
+        fi ;;
+      *)
+        if [ "$active" = "active" ]; then LAST="already active: $name"; continue; fi
+        if res=$(account_change use "$name" 2>&1); then LAST="$res"; else pause_err "$res"; fi ;;
+    esac
+  done
+}
+
+settings_rows() { # label<TAB>key<TAB>current
+  printf 'Memory max (MB)\tMaxMemAlloc\t%s\n' "$(cfg_get MaxMemAlloc)"
+  printf 'Memory min (MB)\tMinMemAlloc\t%s\n' "$(cfg_get MinMemAlloc)"
+  printf 'PermGen (MB)\tPermGen\t%s\n' "$(cfg_get PermGen)"
+  printf 'JVM args\tJvmArgs\t%s\n' "$(cfg_get JvmArgs)"
+  printf 'Java path (empty = auto)\tJavaPath\t%s\n' "$(cfg_get JavaPath)"
+  printf 'Widget Theme\tApplicationTheme\t%s\n' "$(cfg_get ApplicationTheme)"
+  printf 'Icon Theme\tIconTheme\t%s\n' "$(cfg_get IconTheme)"
+  printf 'Background (catpack)\tBackgroundCat\t%s\n' "$(cfg_get BackgroundCat)"
+  printf 'Status Bar\tStatusBarVisible\t%s\n' "$(cfg_get StatusBarVisible)"
+  printf 'Launch maximized\tLaunchMaximized\t%s\n' "$(cfg_get LaunchMaximized)"
+  printf 'Show game time\tShowGameTime\t%s\n' "$(cfg_get ShowGameTime)"
+  printf 'Console max lines\tConsoleMaxLines\t%s\n' "$(cfg_get ConsoleMaxLines)"
+  printf 'Language\tLanguage\t%s\n' "$(cfg_get Language)"
+  printf '[+] Open full Prism GUI Settings\t__gui_settings__\t-\n'
+}
+
+versions_fetch() {
+  python3 - <<'PYEOF'
+import json, urllib.request
+req = urllib.request.Request(
+    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+    headers={"User-Agent": "prism-tui/1.0"})
+m = json.load(urllib.request.urlopen(req, timeout=15))
+for v in m["versions"]:
+    if v["type"] in ("release", "snapshot"):
+        print(f"{v['id']}\t{v['type']}")
+PYEOF
+}
+
+versions_list() { # id<TAB>type from Mojang manifest; cached 6h, stale fallback
+  cached versions.tsv 21600 versions_fetch || \
+    printf '1.21.1\trelease\n1.21\trelease\n1.20.6\trelease\n1.20.4\trelease\n1.20.1\trelease\n'
+}
+
+loader_fetch() { # $1 loader key, $2 mc version -> prints version or empty
+  python3 - "$1" "$2" <<'PYEOF'
+import json, re, sys, urllib.request
+kind, ver = sys.argv[1], sys.argv[2]
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "prism-tui/1.0"})
+    return urllib.request.urlopen(req, timeout=15).read().decode()
+try:
+    if kind == "fabric":
+        print(json.loads(get(f"https://meta.fabricmc.net/v2/versions/loader/{ver}"))[0]["loader"]["version"])
+    elif kind == "quilt":
+        print(json.loads(get(f"https://meta.quiltmc.org/v3/versions/loader/{ver}"))[0]["loader"]["version"])
+    elif kind == "neoforge":
+        if ver == "1.20.1":
+            vs = [v for v in re.findall(r"<version>([^<]+)</version>", get(
+                "https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml"))
+                if v.startswith("1.20.1-")]
+        else:
+            parts = ver.split(".")
+            prefix = f"{parts[1]}.{parts[2]}." if len(parts) >= 3 else f"{parts[1]}."
+            vs = [v for v in re.findall(r"<version>([^<]+)</version>", get(
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml"))
+                if v.startswith(prefix)]
+        if vs: print(vs[-1])
+    elif kind == "forge":
+        vs = [v for v in re.findall(r"<version>([^<]+)</version>", get(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml"))
+            if v.startswith(ver + "-")]
+        if vs: print(vs[-1])
+except Exception:
+    pass
+PYEOF
+}
+
+loader_latest() { # $1 loader key (fabric|quilt|neoforge|forge), $2 mc version (cached 1h)
+  case "$1" in fabric|quilt|neoforge|forge) ;; *) return 1 ;; esac
+  cached "loader-$1-$2.txt" 3600 loader_fetch "$1" "$2"
+}
+
+step_box() { gum style --border normal --padding "0 1" --border-foreground "$TACC" --foreground "$TCREAM" "$1"; }
+
+mr_search_fetch() { # $1 query, $2 mc version (opt), $3 loader (opt)
+  # -> title<TAB>downloads<TAB>project_id<TAB>mc-versions
+  python3 - "${1-}" "${2-}" "${3-}" <<'PYEOF'
+import json, sys, urllib.parse, urllib.request
+query, mcver, loader = sys.argv[1], sys.argv[2], sys.argv[3]
+facets = [["project_type:modpack"]]
+if mcver:
+    facets.append([f"versions:{mcver}"])
+if loader:
+    facets.append([f"categories:{loader}"])
+params = urllib.parse.urlencode({
+    "query": query, "limit": 40,
+    "index": "relevance" if query else "downloads",
+    "facets": json.dumps(facets)})
+url = "https://api.modrinth.com/v2/search?" + params
+req = urllib.request.Request(url, headers={"User-Agent": "prism-tui/1.0"})
+for h in json.load(urllib.request.urlopen(req, timeout=15))["hits"]:
+    allv = h.get("versions", [])
+    show = [v for v in allv if v == mcver][:1] if mcver else allv[-3:]
+    if not show:
+        show = allv[-3:]
+    title = str(h["title"]).replace("\t", " ").replace("\n", " ")
+    print(f"{title}\t{h['downloads']:,}\t{h['project_id']}\t{','.join(show)}")
+PYEOF
+}
+
+modrinth_search() { # $1 query, $2 mc version (opt), $3 loader (opt); cached 10 min
+  local q="${1-}" ver="${2-}" loader="${3-}" key
+  key="mr-search-$(printf '%s|%s|%s' "$q" "$ver" "$loader" | md5sum | cut -c1-16).tsv"
+  cached "$key" 600 mr_search_fetch "$q" "$ver" "$loader"
+}
+
+mr_versions_fetch() { # $1 project_id -> display fields + filename + url
+  python3 - "$1" <<'PYEOF'
+import json, sys, urllib.request
+pid = sys.argv[1]
+req = urllib.request.Request(f"https://api.modrinth.com/v2/project/{pid}/version",
+                             headers={"User-Agent": "prism-tui/1.0"})
+for v in json.load(urllib.request.urlopen(req, timeout=15))[:50]:
+    files = v.get("files") or []
+    f = next((x for x in files if x.get("primary")), files[0] if files else None)
+    if not f:
+        continue
+    name = str(v.get("name") or v.get("version_number") or "?")
+    vn = str(v.get("version_number") or "")
+    label = name if name == vn else f"{name} ({vn})"
+    label = label.replace("\t", " ").replace("\n", " ")
+    mc = ",".join(v.get("game_versions", []))
+    loaders = ",".join(v.get("loaders", []))
+    typ = v.get("version_type", "")
+    date = (v.get("date_published") or "")[:10]
+    size = f.get("size") or 0
+    sz = f"{size / 1048576:.1f} MB" if size else "?"
+    print(f"{label}\t{mc}\t{loaders}\t{typ}\t{date}\t{f['filename']}\t{f['url']}\t{sz}")
+PYEOF
+}
+
+modrinth_versions() { # $1 project_id (cached 10 min)
+  cached "mr-versions-$1.tsv" 600 mr_versions_fetch "$1"
+}
+
+modrinth_download() { # $1 url, $2 filename -> prints downloaded path
+  python3 - "$1" "$2" <<'PYEOF'
+import os, sys, urllib.request
+url, name = sys.argv[1], os.path.basename(sys.argv[2])
+out = os.path.join(os.path.expanduser("~/Downloads"), name)
+if os.path.exists(out) and os.path.getsize(out) > 0:
+    print(out); sys.exit(0)
+req = urllib.request.Request(url, headers={"User-Agent": "prism-tui/1.0"})
+tmp = out + ".part"
+with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as fh:
+    while True:
+        chunk = r.read(1 << 16)
+        if not chunk:
+            break
+        fh.write(chunk)
+os.replace(tmp, out)
+print(out)
+PYEOF
+}
+
+cf_search_fetch() { # $1 query (empty = popular), $2 mc version (opt), $3 loader type number (opt)
+  # -> title<TAB>downloads<TAB>mod_id<TAB>mc-versions
+  python3 - "$CF_KEY" "$1" "${2:-}" "${3:-}" <<'PYEOF'
+import json, re, sys, urllib.parse, urllib.request
+key, query, mcver, ltype = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+params = {"gameId": "432", "classId": "4471", "sortField": "2", "sortOrder": "desc", "pageSize": "50"}
+if query:
+    params["searchFilter"] = query
+if mcver:
+    params["gameVersion"] = mcver
+if ltype.isdigit():
+    params["modLoaderType"] = ltype
+url = "https://api.curseforge.com/v1/mods/search?" + urllib.parse.urlencode(params)
+req = urllib.request.Request(url, headers={"x-api-key": key, "Accept": "application/json",
+                                           "User-Agent": "prism-tui/1.0"})
+for m in json.load(urllib.request.urlopen(req, timeout=20)).get("data", []):
+    title = str(m.get("name", "?")).replace("\t", " ").replace("\n", " ")
+    vers = sorted({str(x.get("gameVersion", "")) for x in (m.get("latestFilesIndexes") or [])
+                   if re.fullmatch(r"\d+\.\d+(\.\d+)?", str(x.get("gameVersion", "")))})
+    print(f"{title}\t{m.get('downloadCount', 0):,}\t{m['id']}\t{','.join(vers[-3:])}")
+PYEOF
+}
+
+curseforge_search() { # $1 query, $2 mc version (opt), $3 loader type number (opt); cached 10 min
+  local q="$1" ver="${2:-}" ltype="${3:-}" key
+  key="cf-search-$(printf '%s|%s|%s' "$q" "$ver" "$ltype" | md5sum | cut -c1-16).tsv"
+  cached "$key" 600 cf_search_fetch "$q" "$ver" "$ltype"
+}
+
+cf_files_fetch() { # $1 mod_id -> label<TAB>mc<TAB>loaders<TAB>type<TAB>date<TAB>filename<TAB>modid:fileid<TAB>size
+  python3 - "$CF_KEY" "$1" <<'PYEOF'
+import json, re, sys, urllib.request
+key, modid = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(f"https://api.curseforge.com/v1/mods/{modid}/files?pageSize=50",
+                             headers={"x-api-key": key, "Accept": "application/json",
+                                      "User-Agent": "prism-tui/1.0"})
+files = json.load(urllib.request.urlopen(req, timeout=20)).get("data", [])
+files.sort(key=lambda f: f.get("fileDate", ""), reverse=True)
+types = {1: "release", 2: "beta", 3: "alpha"}
+for f in files:
+    fn = str(f.get("fileName") or "")
+    if not fn.lower().endswith((".zip", ".mrpack")):
+        continue
+    gv = [str(g) for g in (f.get("gameVersions") or [])]
+    mc = [g for g in gv if re.fullmatch(r"\d+\.\d+(\.\d+)?", g)]
+    loaders = [g for g in gv if not re.fullmatch(r"\d+\.\d+(\.\d+)?", g)]
+    label = str(f.get("displayName") or fn).replace("\t", " ").replace("\n", " ")
+    size = f.get("fileLength") or 0
+    sz = f"{size / 1048576:.1f} MB" if size else "?"
+    typ = types.get(f.get("releaseType"), "?")
+    date = (f.get("fileDate") or "")[:10]
+    print(f"{label}\t{','.join(mc[:3])}\t{','.join(loaders[:3])}\t{typ}\t{date}\t{fn}\t{modid}:{f['id']}\t{sz}")
+PYEOF
+}
+
+curseforge_versions() { # $1 mod_id (cached 10 min)
+  cached "cf-versions-$1.tsv" 600 cf_files_fetch "$1"
+}
+
+cf_download_fetch() { # $1 mod_id, $2 file_id, $3 filename -> prints downloaded path
+  python3 - "$CF_KEY" "$1" "$2" "$3" <<'PYEOF'
+import json, os, sys, urllib.request
+key, modid, fileid, name = sys.argv[1:5]
+name = os.path.basename(name)
+out = os.path.join(os.path.expanduser("~/Downloads"), name)
+if os.path.exists(out) and os.path.getsize(out) > 0:
+    print(out); sys.exit(0)
+hdr = {"x-api-key": key, "Accept": "application/json", "User-Agent": "prism-tui/1.0"}
+try:
+    req = urllib.request.Request(
+        f"https://api.curseforge.com/v1/mods/{modid}/files/{fileid}/download-url", headers=hdr)
+    url = json.load(urllib.request.urlopen(req, timeout=20)).get("data")
+except Exception:
+    url = None
+if not url:
+    print("this modpack blocks third-party downloads — download it from the CurseForge website", file=sys.stderr)
+    sys.exit(1)
+req = urllib.request.Request(url, headers={"User-Agent": "prism-tui/1.0"})
+tmp = out + ".part"
+with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as fh:
+    while True:
+        chunk = r.read(1 << 16)
+        if not chunk:
+            break
+        fh.write(chunk)
+os.replace(tmp, out)
+print(out)
+PYEOF
+}
+
+pause_err() {
+  printf '\033[2J\033[H'
+  gum style --border normal --padding "0 1" --border-foreground "$TERROR" --foreground "$TERROR" "$1"
+  sleep 2
+  printf '\033[2J\033[H'
+}
+
+add_wizard() {
+  local name ver loader latest luid="" lver="" disp="Vanilla" source="" query results pick pid
+  local fname url path
+  step_box "STEP 1/5 · SOURCE — where should this instance come from?"
+  local cf_ver cf_loader cf_ltype mr_ver mr_loader sel
+  source=$(gum choose --header="Source" "Blank instance" "Modrinth modpack" "CurseForge modpack" "CurseForge .zip file") || return 0
+  case "$source" in
+    "Modrinth modpack")
+      mr_ver=""; mr_loader=""; query=""
+      while true; do
+        step_box "MODRINTH — modpacks · filters: MC ${mr_ver:-any} · ${mr_loader:-any loader}"
+        results=$(modrinth_search "$query" "$mr_ver" "$mr_loader") || true
+        pick=$( { printf '[ Search Modrinth modpacks… ]\t\t__search__\t\n'
+                  printf '[ Filter: Minecraft version… (now: %s) ]\t\t__ver__\t\n' "${mr_ver:-any}"
+                  printf '[ Filter: Mod loader… (now: %s) ]\t\t__loader__\t\n' "${mr_loader:-any}"
+                  printf '[ Clear filters ]\t\t__clear__\t\n'
+                  [ -n "$results" ] && printf '%s\n' "$results"; } \
+              | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+              --prompt='modrinth> ' --header='Recommended · Downloads · MC versions · ENTER select · ESC cancel') || return 0
+        [ -n "$pick" ] || return 0
+        case "$(printf '%s' "$pick" | cut -f3)" in
+          __ver__)
+            sel=$( { echo 'Any version'; versions_list | cut -f1; } \
+                 | fzf --reverse --no-mouse --prompt='MC version> ' \
+                   --header='Filter by Minecraft version · type to search · ESC cancel') || continue
+            [ "$sel" = "Any version" ] && sel=""
+            mr_ver="$sel"
+            continue ;;
+          __loader__)
+            sel=$(printf 'Any loader\nfabric\nforge\nneoforge\nquilt\n' \
+                 | fzf --reverse --no-mouse --prompt='loader> ' \
+                   --header='Filter by mod loader · ENTER select · ESC cancel') || continue
+            [ "$sel" = "Any loader" ] && sel=""
+            mr_loader="$sel"
+            continue ;;
+          __clear__)
+            mr_ver=""; mr_loader=""; query=""
+            continue ;;
+          __search__)
+            query=$(gum input --placeholder "e.g. create, better mc, dawncraft" --prompt="Search Modrinth > ") || continue
+            step_box "Searching Modrinth for: ${query:-popular} …" ;;
+        esac
+        results=$(modrinth_search "$query" "$mr_ver" "$mr_loader") || true
+        if [ -z "$results" ]; then
+          pause_err "no modpacks found${query:+ for '$query'}${mr_ver:+ · MC $mr_ver}${mr_loader:+ · $mr_loader}"
+          query=""
+          continue
+        fi
+        pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+              --prompt='modrinth> ' \
+              --header="Pack · Downloads · MC versions${query:+ · '$query'}${mr_ver:+ · MC $mr_ver}${mr_loader:+ · $mr_loader} · ENTER select · ESC back") || { query=""; continue; }
+        [ -n "$pick" ] || { query=""; continue; }
+        pid=$(printf '%s' "$pick" | cut -f3)
+        break
+      done
+      step_box "MODRINTH — choose version (newest first)"
+      results=$(modrinth_versions "$pid") || true
+      [ -n "$results" ] || { pause_err "no downloadable versions found for this modpack"; return 1; }
+      pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,3,4,5,8 --reverse --no-mouse \
+            --prompt='version> ' --header='Version · MC · Loaders · Type · Date · Size · ENTER download') || return 0
+      [ -n "$pick" ] || return 0
+      fname=$(printf '%s' "$pick" | cut -f6)
+      url=$(printf '%s' "$pick" | cut -f7)
+      path=$(gum spin --spinner dot --title "Downloading $fname" -- \
+             "$0" --modrinth-download "$url" "$fname" 2>/dev/null) || { pause_err "download failed"; return 1; }
+      nohup prismlauncher --import "$path" >/dev/null 2>&1 & disown 2>/dev/null || true
+      LAST="importing modpack: $path — confirm the dialog in Prism"
+      return 0 ;;
+    "CurseForge modpack")
+      cf_ver=""; cf_loader=""; cf_ltype=""; query=""
+      while true; do
+        step_box "CURSEFORGE — modpacks · filters: MC ${cf_ver:-any} · ${cf_loader:-any loader}"
+        results=$(curseforge_search "$query" "$cf_ver" "$cf_ltype") || true
+        pick=$( { printf '[ Search CurseForge modpacks… ]\t\t__search__\t\n'
+                  printf '[ Filter: Minecraft version… (now: %s) ]\t\t__ver__\t\n' "${cf_ver:-any}"
+                  printf '[ Filter: Mod loader… (now: %s) ]\t\t__loader__\t\n' "${cf_loader:-any}"
+                  printf '[ Clear filters ]\t\t__clear__\t\n'
+                  [ -n "$results" ] && printf '%s\n' "$results"; } \
+              | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+              --prompt='curseforge> ' --header='Recommended · Downloads · MC versions · ENTER select · ESC cancel') || return 0
+        [ -n "$pick" ] || return 0
+        case "$(printf '%s' "$pick" | cut -f3)" in
+          __ver__)
+            sel=$( { echo 'Any version'; versions_list | cut -f1; } \
+                 | fzf --reverse --no-mouse --prompt='MC version> ' \
+                   --header='Filter by Minecraft version · type to search · ESC cancel') || continue
+            [ "$sel" = "Any version" ] && sel=""
+            cf_ver="$sel"
+            continue ;;
+          __loader__)
+            sel=$(printf 'Any loader\nForge\nNeoForge\nFabric\nQuilt\n' \
+                 | fzf --reverse --no-mouse --prompt='loader> ' \
+                   --header='Filter by mod loader · ENTER select · ESC cancel') || continue
+            cf_loader="$sel"
+            case "$cf_loader" in
+              Forge) cf_ltype=1 ;;
+              NeoForge) cf_ltype=6 ;;
+              Fabric) cf_ltype=4 ;;
+              Quilt) cf_ltype=5 ;;
+              *) cf_loader=""; cf_ltype="" ;;
+            esac
+            continue ;;
+          __clear__)
+            cf_ver=""; cf_loader=""; cf_ltype=""; query=""
+            continue ;;
+          __search__)
+            query=$(gum input --placeholder "e.g. create, better mc, dawncraft" --prompt="Search CurseForge > ") || continue
+            step_box "Searching CurseForge for: ${query:-popular} …" ;;
+        esac
+        results=$(curseforge_search "$query" "$cf_ver" "$cf_ltype") || true
+        if [ -z "$results" ]; then
+          pause_err "no modpacks found${query:+ for '$query'}${cf_ver:+ · MC $cf_ver}${cf_loader:+ · $cf_loader}"
+          query=""
+          continue
+        fi
+        pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,4 --nth=1 --reverse --no-mouse \
+              --prompt='curseforge> ' \
+              --header="Pack · Downloads · MC versions${query:+ · '$query'}${cf_ver:+ · MC $cf_ver}${cf_loader:+ · $cf_loader} · ENTER select · ESC back") || { query=""; continue; }
+        [ -n "$pick" ] || { query=""; continue; }
+        pid=$(printf '%s' "$pick" | cut -f3)
+        break
+      done
+      step_box "CURSEFORGE — choose version (newest first)"
+      results=$(curseforge_versions "$pid") || true
+      [ -n "$results" ] || { pause_err "no downloadable versions found for this modpack"; return 1; }
+      pick=$(printf '%s\n' "$results" | fzf --delimiter=$'\t' --with-nth=1,2,3,4,5,8 --reverse --no-mouse \
+            --prompt='version> ' --header='Version · MC · Loaders · Type · Date · Size · ENTER download') || return 0
+      [ -n "$pick" ] || return 0
+      fname=$(printf '%s' "$pick" | cut -f6)
+      filekey=$(printf '%s' "$pick" | cut -f7)
+      path=$(gum spin --spinner dot --title "Downloading $fname" -- \
+             "$0" --curseforge-download "${filekey%%:*}" "${filekey#*:}" "$fname" 2>/dev/null) || { pause_err "download failed"; return 1; }
+      nohup prismlauncher --import "$path" >/dev/null 2>&1 & disown 2>/dev/null || true
+      LAST="importing modpack: $path — confirm the dialog in Prism"
+      return 0 ;;
+    "CurseForge .zip file")
+      step_box "CURSEFORGE — pick a .zip from Downloads, or type a path"
+      pick=$( { find "$HOME/Downloads" -maxdepth 1 -iname '*.zip' -printf '%T@\t%p\n' 2>/dev/null \
+                 | sort -rn | cut -f2-; echo '[ type path manually… ]'; } \
+               | fzf --reverse --no-mouse --prompt='curseforge> ' --header='Newest zips first · ENTER select · ESC cancel') || return 0
+      [ -n "$pick" ] || return 0
+      if [ "$pick" = "[ type path manually… ]" ]; then
+        path=$(gum input --value="$HOME/Downloads/" --prompt="Path to .zip > ") || return 0
+        path="${path/#\~/$HOME}"
+      else
+        path="$pick"
+      fi
+      [ -f "$path" ] || { pause_err "file not found: $path"; return 1; }
+      nohup prismlauncher --import "$path" >/dev/null 2>&1 & disown 2>/dev/null || true
+      LAST="importing CurseForge zip: $path — confirm the dialog in Prism"
+      return 0 ;;
+  esac
+  step_box "STEP 2/5 · NEW INSTANCE — name"
+  name=$(gum input --placeholder "e.g. My Modpack" --prompt "Instance name > ") || return 0
+  [ -n "$name" ] || return 0
+  case "$name" in */*|"."|"..") pause_err "name cannot contain /"; return 1 ;; esac
+  [ ! -e "$INST/$name" ] || { pause_err "instance '$name' already exists"; return 1; }
+
+  step_box "STEP 3/5 · MINECRAFT VERSION — type to search, like Prism's list"
+  if [ ! -s "$CACHE/versions.tsv" ]; then step_box "Fetching Minecraft version list from Mojang…"; fi
+  ver=$(versions_list | fzf --delimiter=$'\t' --with-nth=1,2 --reverse --no-mouse \
+        --prompt='MC version> ' --header='release + snapshot · ENTER select · ESC cancel' \
+        | cut -f1)
+  [ -n "$ver" ] || return 0
+
+  step_box "STEP 4/5 · MOD LOADER"
+  loader=$(gum choose --header="Loader for MC $ver" "Vanilla" "Fabric" "Forge" "NeoForged" "Quilt") || return 0
+  case "$loader" in
+    Vanilla) ;;
+    Fabric)    luid="net.fabricmc.fabric-loader"; latest=$(loader_latest fabric "$ver") ;;
+    Quilt)     luid="net.quiltmc.quilt-loader";   latest=$(loader_latest quilt "$ver") ;;
+    NeoForged) luid="net.neoforged";              latest=$(loader_latest neoforge "$ver") ;;
+    Forge)     luid="net.minecraftforge";         latest=$(loader_latest forge "$ver") ;;
+  esac
+  if [ -n "$luid" ]; then
+    if [ -n "$latest" ]; then
+      lver=$(gum input --value "$latest" --prompt="$loader version > ") || return 0
+    else
+      lver=$(gum input --prompt="$loader version (latest lookup failed, type it) > ") || return 0
+    fi
+    [ -n "$lver" ] || { luid=""; }
+    disp="$loader $lver"
+  fi
+
+  step_box "STEP 5/5 · SUMMARY
+
+Name:    $name
+Version: Minecraft $ver
+Loader:  $disp"
+  gum confirm --default=true "Create this instance?" || return 0
+  if msg=$(create_instance "$name" "$ver" "$luid" "$lver" 2>&1); then
+    LAST="created: $name (MC $ver · $disp)"
+  else
+    pause_err "$msg"
+  fi
+}
+
+settings_menu() {
+  local out key sel label newval res
+  out=$(settings_rows | fzf --delimiter=$'\t' --with-nth=1,3 --reverse --no-mouse \
+        --prompt='settings> ' --header="$LOGO" --expect=esc) || return 0
+  sel=$(printf '%s\n' "$out" | sed -n '2p')
+  [ -n "$sel" ] || return 0
+  key=$(printf '%s' "$sel" | cut -f2)
+  label=$(printf '%s' "$sel" | cut -f1)
+  if [ "$key" = "__gui_settings__" ]; then open_gui; LAST="opened Prism GUI"; return 0; fi
+  case "$key" in
+    ApplicationTheme)
+      newval=$( { ls "$DATA/themes" 2>/dev/null; cfg_get ApplicationTheme; echo dark; echo system; } | sort -u | gum choose --header="$label (current: $(cfg_get "$key"))" ) || return 0 ;;
+    IconTheme)
+      newval=$( { ls "$DATA/iconthemes" 2>/dev/null; echo breeze_dark; cfg_get IconTheme; } | sort -u | gum choose --header="$label (current: $(cfg_get "$key"))" ) || return 0 ;;
+    BackgroundCat)
+      newval=$( { ls "$DATA/catpacks" 2>/dev/null; echo kitteh; echo rory; echo teawie; cfg_get BackgroundCat; } | sort -u | gum choose --header="$label (current: $(cfg_get "$key"))" ) || return 0 ;;
+    StatusBarVisible|ShowGameTime|LaunchMaximized)
+      newval=$(printf 'true\nfalse\n' | gum choose --header="$label (current: $(cfg_get "$key"))") || return 0 ;;
+    *)
+      newval=$(gum input --value "$(cfg_get "$key")" --prompt="$label > ") || return 0 ;;
+  esac
+  [ -n "${newval:-}" ] || return 0
+  if res=$(apply_cfg "$key" "$newval" 2>&1); then
+    LAST="$res"
+  else
+    pause_err "$res"
+  fi
+}
+
+view_log() {
+  local log="$INST/$1/minecraft/logs/latest.log"
+  if [ ! -f "$log" ]; then pause_err "no log yet for $2"; return; fi
+  # fzf is the pager: type to search, ESC closes, Ctrl-C safe.
+  tail -n 3000 "$log" | fzf --reverse --no-mouse --tac --prompt='log> ' \
+    --header="$2 · latest.log (last 3000 lines, newest first) · type to filter · ESC close" >/dev/null || true
+}
+
+resolve() {
+  local q
+  q=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  rows | awk -F '\t' -v q="$q" '
+    { n = tolower($2); d = tolower($3) }
+    index(n, q) && !hit { print $3; hit = 1; exit }
+    index(d, q) && !hit2 { dir = $3; hit2 = 1 }
+    END { if (!hit && hit2) print dir }'
+}
+
+case "${1:-}" in
+  --list)    rows | cut -f1; exit 0 ;;
+  --resolve)
+    out=$(resolve "${2:?usage: prism-tui --resolve <substring>}")
+    [ -n "$out" ] || exit 1
+    printf '%s\n' "$out"; exit 0 ;;
+  --add-instance)
+    create_instance "${2:?usage: prism-tui --add-instance <name> [mcver] [loader-uid loader-version]}" \
+      "${3:-1.21.1}" "${4:-}" "${5:-}" || exit 1
+    echo "created: $2"; exit 0 ;;
+  --versions) versions_list | head -5; exit 0 ;;
+  --loader-latest) loader_latest "${2:?usage: prism-tui --loader-latest <fabric|quilt|neoforge|forge> <mcver>}" "${3:?usage: prism-tui --loader-latest <kind> <mcver>}"; exit $? ;;
+  --modrinth-search) modrinth_search "${2-}" "${3-}" "${4-}"; exit $? ;;
+  --modrinth-versions) modrinth_versions "${2:?usage: prism-tui --modrinth-versions <project-id>}"; exit $? ;;
+  --modrinth-download) modrinth_download "${2:?usage: prism-tui --modrinth-download <url> <filename>}" "${3:?usage: prism-tui --modrinth-download <url> <filename>}"; exit $? ;;
+  --curseforge-search) curseforge_search "${2-}" "${3-}" "${4-}"; exit $? ;;
+  --curseforge-versions) curseforge_versions "${2:?usage: prism-tui --curseforge-versions <mod-id>}"; exit $? ;;
+  --curseforge-download) cf_download_fetch "${2:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}" "${3:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}" "${4:?usage: prism-tui --curseforge-download <mod-id> <file-id> <filename>}"; exit $? ;;
+  --settings-list) settings_rows; exit 0 ;;
+  --accounts) accounts_op list; exit $? ;;
+  --account-add) account_change add "${2:?usage: prism-tui --account-add <name>}"; exit $? ;;
+  --account-use) account_change use "${2:?usage: prism-tui --account-use <name>}"; exit $? ;;
+  --account-remove) account_change remove "${2:?usage: prism-tui --account-remove <name>}"; exit $? ;;
+  --set) apply_cfg "${2:?usage: prism-tui --set <key> <value>}" "${3-}"; exit $? ;;
+  --clear-cache) rm -f "${CACHE:?}"/* 2>/dev/null; echo "cache cleared"; exit 0 ;;
+  --version|-V) echo "prism-tui $VERSION"; exit 0 ;;
+  --help|-h) sed -n '2,13p' "$0"; exit 0 ;;
+esac
+
+if [ $# -ge 1 ]; then
+  dir=$(resolve "$1")
+  [ -n "$dir" ] || { echo "prism-tui: no instance matching '$1'" >&2; exit 1; }
+  launch "$dir"; echo "launched: $dir"; exit 0
+fi
+
+while true; do
+  hdr="$LOGO"$'\n'"${LAST:+> $LAST$'\n'}ENTER launch · C-l log · C-o folder · C-e edit · C-d delete · ESC quit"
+  out=$(menu_rows | fzf --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
+        --prompt='prism> ' --header="$hdr" --expect=ctrl-l,ctrl-o,ctrl-e,ctrl-d,esc)
+  key=$(printf '%s\n' "$out" | sed -n '1p')
+  sel=$(printf '%s\n' "$out" | sed -n '2p')
+  [ -n "$sel" ] || exit 0
+  name=$(printf '%s' "$sel" | cut -f2)
+  dir=$(printf '%s' "$sel" | cut -f3)
+  case "$dir" in
+    __add__) add_wizard; continue ;;
+    __accounts__) accounts_menu; continue ;;
+    __settings__) settings_menu; continue ;;
+    __gui__) open_gui; LAST="opened Prism GUI"; continue ;;
+    */*|"") echo "prism-tui: bad selection" >&2; exit 1 ;;
+  esac
+  case "$key" in
+    ctrl-o) xdg-open "$INST/$dir/minecraft" >/dev/null 2>&1 & LAST="opened folder: $name" ;;
+    ctrl-e) "${EDITOR:-vi}" "$INST/$dir/instance.cfg"; LAST="edited: $name" ;;
+    ctrl-l) view_log "$dir" "$name"; LAST="viewed log: $name" ;;
+    ctrl-d)
+      if gum confirm --default=false "Delete instance '$name'?"; then
+        rm -rf -- "$INST/$dir"; LAST="deleted: $name"
+      else
+        LAST="delete cancelled: $name"
+      fi ;;
+    esc) exit 0 ;;
+    *) launch "$dir"; LAST="launched: $name" ;;
+  esac
+done

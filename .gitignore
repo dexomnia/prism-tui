@@ -1,0 +1,4 @@
+.freebuff/
+*.tmp
+*.part
+.DS_Store
