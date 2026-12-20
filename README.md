@@ -74,11 +74,16 @@ Menu keys:
 | Key      | Action              |
 |----------|---------------------|
 | ENTER    | Launch instance / select |
+| TAB      | Actions for the highlighted instance: Launch, Kill, Edit, Change Group, Folder, Export, Copy, Delete, Create Shortcut |
 | Ctrl-l   | View last log       |
 | Ctrl-o   | Open `.minecraft` folder |
 | Ctrl-e   | Edit `instance.cfg` |
 | Ctrl-d   | Delete instance     |
 | ESC      | Quit                |
+
+TAB opens the instance action menu, like the right-click menu in Prism Launcher.
+`Edit` opens the instance tabs: Minecraft Log, Version, Mods, Resource Packs,
+Shader Packs, Notes, Worlds, Servers, Screenshots, Settings and Other Logs.
 
 Closing the terminal only exits the TUI. Prism Launcher and a running game keep going.
 

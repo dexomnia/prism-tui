@@ -4,6 +4,15 @@ All notable changes to prism-tui are listed here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- TAB opens an action menu for the highlighted instance: Launch, Kill (when running),
+  Edit, Change Group, Folder, Export, Copy, Delete, Create Shortcut.
+- Edit submenu with instance tabs: Minecraft Log, Version, Mods, Resource Packs,
+  Shader Packs, Notes, Worlds, Servers, Screenshots, Settings, Other Logs.
+- Aligned colored tables for Modrinth and CurseForge search and version lists.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added

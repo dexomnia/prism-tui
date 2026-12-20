@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # prism-tui — keyboard-first Prism Launcher control.
-# ENTER launch · C-l log · C-o .minecraft · C-e edit instance.cfg · C-d delete · ESC quit
+# ENTER launch · TAB actions (launch, kill, edit, group, folder, export, copy, delete, shortcut)
+# C-l log · C-o .minecraft · C-e edit instance.cfg · C-d delete · ESC quit
 # Pinned entries: [+] Add Instance · [A] Accounts · [=] Settings · [@] Prism GUI
 # Closing this terminal (or ESC) only exits the TUI — Prism and any running
 # game keep going (launches are detached). Re-enter: Super+Alt+P, or run
@@ -13,7 +14,7 @@
 #        --accounts | --account-add <name> | --account-use <name> | --account-remove <name>
 #        --version
 set -u
-VERSION="1.0.0"
+VERSION="1.1.0"
 INST="$HOME/.local/share/PrismLauncher/instances"
 DATA="$HOME/.local/share/PrismLauncher"
 CFG="$DATA/prismlauncher.cfg"
@@ -912,6 +913,488 @@ view_log() {
     --header="$2 · latest.log (last 3000 lines, newest first) · type to filter · ESC close" >/dev/null || true
 }
 
+inst_running() { # $1 instance dir — true when its game process is alive
+  rows | awk -F '\t' -v d="$1" '$3 == d && $1 ~ /< running/ { f = 1 } END { exit !f }'
+}
+
+inst_cfg_get() { grep -E "^$2=" "$INST/$1/instance.cfg" 2>/dev/null | head -1 | cut -d= -f2-; }
+
+inst_cfg_set() { # $1 dir, $2 key, $3 value (newlines are saved as \n)
+  python3 - "$INST/$1/instance.cfg" "$2" "${3-}" <<'PYEOF'
+import os, sys
+path, key, val = sys.argv[1:4]
+if not key or "=" in key or "\n" in key or "\r" in key:
+    print("bad key", file=sys.stderr); sys.exit(1)
+val = val.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+text = open(path, encoding="utf-8", errors="ignore").read() if os.path.exists(path) else "[General]\n"
+lines = text.splitlines(keepends=True)
+for i, line in enumerate(lines):
+    if line.startswith(key + "="):
+        lines[i] = f"{key}={val}\n"; break
+else:
+    for i, line in enumerate(lines):
+        if line.strip() == "[General]":
+            lines.insert(i + 1, f"{key}={val}\n"); break
+    else:
+        lines.insert(0, f"[General]\n{key}={val}\n")
+tmp = path + ".prism-tui.tmp"
+open(tmp, "w", encoding="utf-8").write("".join(lines))
+os.replace(tmp, path)
+PYEOF
+}
+
+kill_instance() { # $1 dir
+  python3 - "$INST/$1" <<'PYEOF'
+import os, signal, sys
+target = sys.argv[1].rstrip("/") + "/"
+killed = []
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    try:
+        comm = open(f"/proc/{pid}/comm").read().strip()
+        if comm not in ("java", "javaw"):
+            continue
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "ignore").replace("\0", " ")
+    except Exception:
+        continue
+    if target in cmd:
+        try:
+            os.kill(int(pid), signal.SIGTERM); killed.append(pid)
+        except Exception:
+            pass
+print(("killed pid " + ", ".join(killed)) if killed else "no running game found")
+PYEOF
+}
+
+edit_notes() { # $1 dir, $2 name
+  local tmp notes
+  tmp=$(mktemp)
+  notes=$(python3 - "$INST/$1/instance.cfg" <<'PYEOF'
+import sys
+try:
+    for line in open(sys.argv[1], encoding="utf-8", errors="ignore"):
+        if line.startswith("notes="):
+            print(line[6:].rstrip("\r\n").replace("\\n", "\n"), end="")
+            break
+except FileNotFoundError:
+    pass
+PYEOF
+)
+  printf '%s' "$notes" > "$tmp"
+  "${EDITOR:-vi}" "$tmp"
+  inst_cfg_set "$1" notes "$(cat "$tmp")" || { rm -f "$tmp"; pause_err "could not save notes"; return 0; }
+  rm -f "$tmp"
+  LAST="saved notes: $2"
+}
+
+inst_components() { # $1 dir -> row<TAB>uid<TAB>version
+  python3 - "$INST/$1/mmc-pack.json" <<'PYEOF'
+import json, sys
+try:
+    pack = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for c in pack.get("components", []):
+    name = str(c.get("cachedName") or c.get("uid") or "?")
+    ver = str(c.get("version") or "?")
+    uid = str(c.get("uid") or "?")
+    print(f"{name:<28} {ver:<24} {uid}\t{uid}\t{ver}")
+PYEOF
+}
+
+inst_component_set() { # $1 dir, $2 uid, $3 version
+  python3 - "$INST/$1/mmc-pack.json" "$2" "$3" <<'PYEOF'
+import json, os, sys
+path, uid, ver = sys.argv[1:4]
+pack = json.load(open(path))
+for c in pack.get("components", []):
+    if c.get("uid") == uid:
+        c["version"] = ver
+        if "cachedVersion" in c:
+            c["cachedVersion"] = ver
+        break
+else:
+    print("component not found", file=sys.stderr); sys.exit(1)
+tmp = path + ".prism-tui.tmp"
+json.dump(pack, open(tmp, "w"), indent=4)
+os.replace(tmp, path)
+PYEOF
+}
+
+version_menu() { # $1 dir, $2 name
+  local out sel uid cur newver res
+  while true; do
+    out=$(inst_components "$1" | fzf --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
+          --prompt='version> ' --header="$2 · version components · ENTER change version · ESC back") || return 0
+    [ -n "$out" ] || return 0
+    uid=$(printf '%s' "$out" | cut -f2)
+    cur=$(printf '%s' "$out" | cut -f3)
+    if [ "$uid" = "net.minecraft" ]; then
+      newver=$( { echo "$cur"; versions_list | cut -f1; } | fzf --reverse --no-mouse \
+                --prompt='Minecraft version> ' \
+                --header="$2 · current: $cur · type to search · ESC back") || continue
+    else
+      newver=$(gum input --value "$cur" --prompt="$uid version > ") || continue
+    fi
+    [ -n "$newver" ] || continue
+    if res=$(inst_component_set "$1" "$uid" "$newver" 2>&1); then
+      LAST="set $uid to $newver: $2"
+    else
+      pause_err "$res"
+    fi
+  done
+}
+
+file_menu() { # $1 dir, $2 name, $3 subdir, $4 label, $5 toggle|open
+  local base="$INST/$1/minecraft/$3" out key sel raw list
+  while true; do
+    if [ ! -d "$base" ]; then pause_err "no $4 folder yet for $2 (start the game once)"; return 0; fi
+    list=$(python3 - "$base" <<'PYEOF'
+import os, sys
+base = sys.argv[1]
+for n in sorted(os.listdir(base), key=str.lower):
+    label = (n[:-9] + "  (off)") if n.endswith(".disabled") else n
+    print(f"{label}\t{n}")
+PYEOF
+)
+    [ -n "$list" ] || { pause_err "no $4 for $2 yet"; return 0; }
+    if [ "$5" = "toggle" ]; then
+      hint="ENTER enable / disable · C-d delete · C-o folder · ESC back"
+    else
+      hint="ENTER open · C-d delete · C-o folder · ESC back"
+    fi
+    out=$(printf '%s\n' "$list" | fzf --ansi --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
+          --prompt="${3}> " --header="$2 · $4 · $hint" --expect=ctrl-d,ctrl-o,esc) || return 0
+    key=$(printf '%s\n' "$out" | sed -n '1p')
+    sel=$(printf '%s\n' "$out" | sed -n '2p')
+    [ -n "$sel" ] || return 0
+    raw=$(printf '%s' "$sel" | cut -f2)
+    case "$key" in
+      esc) return 0 ;;
+      ctrl-o) xdg-open "$base" >/dev/null 2>&1 & ;;
+      ctrl-d)
+        if gum confirm --default=false "Delete '$raw' from $4?"; then
+          rm -rf -- "$base/$raw"
+          LAST="deleted from $4: $raw"
+        fi ;;
+      *)
+        if [ "$5" = "toggle" ]; then
+          if [ "${raw%.disabled}" != "$raw" ]; then
+            mv -- "$base/$raw" "$base/${raw%.disabled}" || pause_err "could not enable $raw"
+          else
+            [ ! -e "$base/$raw.disabled" ] || { pause_err "'$raw.disabled' already exists"; continue; }
+            mv -- "$base/$raw" "$base/$raw.disabled" || pause_err "could not disable $raw"
+          fi
+        else
+          xdg-open "$base/$raw" >/dev/null 2>&1 &
+        fi ;;
+    esac
+  done
+}
+
+servers_view() { # $1 dir, $2 name — read servers.dat (gzip NBT)
+  local base="$INST/$1/minecraft/servers.dat" out
+  [ -f "$base" ] || { pause_err "no saved servers for $2"; return 0; }
+  out=$(python3 - "$base" <<'PYEOF'
+import gzip, struct, sys
+data = open(sys.argv[1], "rb").read()
+if data[:2] == b"\x1f\x8b":
+    data = gzip.decompress(data)
+pos = 0
+def string():
+    global pos
+    n = struct.unpack_from(">H", data, pos)[0]; pos += 2
+    s = data[pos:pos + n].decode("utf-8", "replace"); pos += n
+    return s
+def skip(t):
+    global pos
+    if t == 1: pos += 1
+    elif t == 2: pos += 2
+    elif t == 3: pos += 4
+    elif t == 4: pos += 8
+    elif t == 5: pos += 4
+    elif t == 6: pos += 8
+    elif t == 7:
+        n = struct.unpack_from(">i", data, pos)[0]; pos += 4 + n
+    elif t == 8:
+        n = struct.unpack_from(">H", data, pos)[0]; pos += 2 + n
+    elif t == 9:
+        et = data[pos]; n = struct.unpack_from(">i", data, pos + 1)[0]; pos += 5
+        for _ in range(n): skip(et)
+    elif t == 10:
+        while True:
+            tt = data[pos]; pos += 1
+            if tt == 0: break
+            n = struct.unpack_from(">H", data, pos)[0]; pos += 2 + n
+            skip(tt)
+    elif t == 11:
+        n = struct.unpack_from(">i", data, pos)[0]; pos += 4 + 4 * n
+    elif t == 12:
+        n = struct.unpack_from(">i", data, pos)[0]; pos += 4 + 8 * n
+def payload(t):
+    global pos
+    if t == 8: return string()
+    if t == 9:
+        et = data[pos]; n = struct.unpack_from(">i", data, pos + 1)[0]; pos += 5
+        return [payload(et) for _ in range(n)]
+    if t == 10:
+        d = {}
+        while True:
+            tt = data[pos]; pos += 1
+            if tt == 0: break
+            k = string(); d[k] = payload(tt)
+        return d
+    skip(t); return None
+root = None
+if data and data[0] == 10:
+    pos = 1; string(); root = payload(10)
+for s in (root or {}).get("servers", []):
+    if not isinstance(s, dict): continue
+    name = str(s.get("name", "?")).replace("\t", " ").replace("\n", " ")
+    ip = str(s.get("ip", "?"))
+    print(f"{name:<28} {ip}\t{ip}")
+PYEOF
+) || { pause_err "could not read servers for $2"; return 0; }
+  [ -n "$out" ] || { pause_err "no saved servers for $2"; return 0; }
+  printf '%s\n' "$out" | fzf --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
+    --prompt='servers> ' --header="$2 · saved servers · ESC back" >/dev/null || true
+}
+
+inst_settings_rows() { # $1 dir -> row<TAB>key<TAB>value
+  python3 - "$INST/$1/instance.cfg" <<'PYEOF'
+import sys
+p = sys.argv[1]
+try:
+    lines = open(p, encoding="utf-8", errors="ignore").read().splitlines()
+except FileNotFoundError:
+    lines = []
+for line in lines:
+    if line.startswith("[") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if not k or not (k.replace("_", "").isalnum()):
+        continue
+    raw = v.replace("\t", " ")
+    disp = raw if len(raw) <= 48 else raw[:47] + "…"
+    print(f"{k:<24} {disp}\t{k}\t{raw}")
+PYEOF
+}
+
+instance_settings() { # $1 dir, $2 name
+  local out sel key cur newval
+  while true; do
+    out=$(inst_settings_rows "$1" | fzf --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
+          --prompt='instance> ' --header="$2 · instance.cfg · ENTER edit · ESC back" --expect=esc) || return 0
+    sel=$(printf '%s\n' "$out" | sed -n '2p')
+    [ -n "$sel" ] || return 0
+    key=$(printf '%s' "$sel" | cut -f2)
+    cur=$(printf '%s' "$sel" | cut -f3)
+    newval=$(gum input --value "$cur" --prompt="$key > ") || continue
+    if inst_cfg_set "$1" "$key" "$newval" 2>/dev/null; then
+      LAST="set $key for $2"
+    else
+      pause_err "could not set $key"
+    fi
+  done
+}
+
+other_logs() { # $1 dir, $2 name
+  local base="$INST/$1/minecraft/logs" files pick
+  [ -d "$base" ] || { pause_err "no logs folder yet for $2"; return 0; }
+  files=$(find "$base" -maxdepth 1 -type f -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2-)
+  [ -n "$files" ] || { pause_err "no log files for $2"; return 0; }
+  pick=$(printf '%s\n' "$files" | fzf --reverse --no-mouse --prompt='log> ' \
+        --header="$2 · other logs (newest first) · ENTER view · ESC back") || return 0
+  [ -n "$pick" ] || return 0
+  tail -n 3000 "$pick" | fzf --reverse --no-mouse --tac --prompt='log> ' \
+    --header="$(basename "$pick") · last 3000 lines, newest first · type to filter · ESC back" >/dev/null || true
+}
+
+edit_menu() { # $1 dir, $2 name
+  local pick
+  while true; do
+    pick=$(printf '%s\n' "Minecraft Log" "Version" "Mods" "Resource Packs" "Shader Packs" \
+      "Notes" "Worlds" "Servers" "Screenshots" "Settings" "Other Logs" \
+      | gum choose --header="Edit — $2") || return 0
+    case "$pick" in
+      "Minecraft Log") view_log "$1" "$2"; LAST="viewed log: $2" ;;
+      "Version") version_menu "$1" "$2" ;;
+      "Mods") file_menu "$1" "$2" mods "Mods" toggle ;;
+      "Resource Packs") file_menu "$1" "$2" resourcepacks "Resource Packs" toggle ;;
+      "Shader Packs") file_menu "$1" "$2" shaderpacks "Shader Packs" toggle ;;
+      "Notes") edit_notes "$1" "$2" ;;
+      "Worlds") file_menu "$1" "$2" saves "Worlds" open ;;
+      "Servers") servers_view "$1" "$2" ;;
+      "Screenshots") file_menu "$1" "$2" screenshots "Screenshots" open ;;
+      "Settings") instance_settings "$1" "$2" ;;
+      "Other Logs") other_logs "$1" "$2" ;;
+    esac
+  done
+}
+
+change_group() { # $1 dir, $2 name
+  local cur groups pick g
+  cur=$(inst_cfg_get "$1" group)
+  groups=$(python3 - "$INST" <<'PYEOF'
+import json, os, sys
+root = sys.argv[1]
+names = set()
+for d in os.listdir(root):
+    cfg = os.path.join(root, d, "instance.cfg")
+    if not os.path.isfile(cfg): continue
+    for line in open(cfg, encoding="utf-8", errors="ignore"):
+        if line.startswith("group="):
+            g = line[6:].rstrip("\r\n")
+            if g: names.add(g)
+            break
+try:
+    data = json.load(open(os.path.join(root, "instgroups.json")))
+    names.update((data.get("groups") or {}).keys())
+except Exception:
+    pass
+for g in sorted(names, key=str.lower):
+    print(g)
+PYEOF
+)
+  pick=$( { echo 'No group'; [ -n "$groups" ] && printf '%s\n' "$groups"; echo '[ New group… ]'; } \
+        | fzf --reverse --no-mouse --prompt='group> ' \
+          --header="Group for $2 (now: ${cur:-none}) · ENTER set · ESC cancel") || return 0
+  case "$pick" in
+    'No group') g="" ;;
+    '[ New group… ]') g=$(gum input --prompt="New group name > ") || return 0 ;;
+    *) g="$pick" ;;
+  esac
+  inst_cfg_set "$1" group "$g" || { pause_err "could not set group"; return 0; }
+  python3 - "$INST" <<'PYEOF'
+import json, os, sys
+root = sys.argv[1]
+groups = {}
+for d in sorted(os.listdir(root)):
+    cfg = os.path.join(root, d, "instance.cfg")
+    if not os.path.isfile(cfg): continue
+    g = ""
+    for line in open(cfg, encoding="utf-8", errors="ignore"):
+        if line.startswith("group="):
+            g = line[6:].rstrip("\r\n"); break
+    if g:
+        groups.setdefault(g, {"instances": []})["instances"].append(d)
+path = os.path.join(root, "instgroups.json")
+tmp = path + ".prism-tui.tmp"
+json.dump({"formatVersion": "1", "groups": groups}, open(tmp, "w"), indent=4)
+os.replace(tmp, path)
+PYEOF
+  LAST="group set for $2: ${g:-none}"
+}
+
+export_instance() { # $1 dir, $2 name
+  local out
+  out=$(gum spin --spinner dot --title "Exporting $2" -- python3 - "$INST/$1" "$2" <<'PYEOF'
+import os, sys, time, zipfile
+src, name = sys.argv[1], sys.argv[2]
+downloads = os.path.expanduser("~/Downloads")
+os.makedirs(downloads, exist_ok=True)
+safe = "".join(c if c.isalnum() or c in " ._-" else "_" for c in name).strip() or "instance"
+out = os.path.join(downloads, f"{safe}-{time.strftime('%Y%m%d-%H%M')}.zip")
+skip_dirs = {"logs", "crash-reports", "downloads"}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk(src):
+        if os.path.abspath(root) == os.path.abspath(src):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for f in files:
+            full = os.path.join(root, f)
+            z.write(full, os.path.relpath(full, src))
+print(out)
+PYEOF
+) || { pause_err "export failed for $2"; return 0; }
+  LAST="exported: $out"
+}
+
+copy_instance() { # $1 dir, $2 name -> prints new dir name
+  python3 - "$INST" "$1" "$2" <<'PYEOF'
+import os, shutil, sys, uuid
+root, dirname, name = sys.argv[1:4]
+src = os.path.join(root, dirname)
+base = f"{name} Copy"
+new = base; i = 2
+while os.path.exists(os.path.join(root, new)):
+    new = f"{base} {i}"; i += 1
+dst = os.path.join(root, new)
+shutil.copytree(src, dst)
+cfg = os.path.join(dst, "instance.cfg")
+text = open(cfg, encoding="utf-8", errors="ignore").read() if os.path.exists(cfg) else "[General]\n"
+lines = text.splitlines(keepends=True)
+for k in ("name", "uuid"):
+    val = new if k == "name" else str(uuid.uuid4())
+    for i, line in enumerate(lines):
+        if line.startswith(k + "="):
+            lines[i] = f"{k}={val}\n"; break
+    else:
+        for i, line in enumerate(lines):
+            if line.strip() == "[General]":
+                lines.insert(i + 1, f"{k}={val}\n"); break
+        else:
+            lines.insert(0, f"[General]\n{k}={val}\n")
+open(cfg, "w", encoding="utf-8").write("".join(lines))
+print(new)
+PYEOF
+}
+
+create_shortcut() { # $1 dir, $2 name -> prints shortcut path
+  python3 - "$1" "$2" <<'PYEOF'
+import os, subprocess, sys
+instid, name = sys.argv[1:3]
+try:
+    desktop = subprocess.check_output(["xdg-user-dir", "DESKTOP"], stderr=subprocess.DEVNULL, text=True).strip()
+except Exception:
+    desktop = ""
+if not desktop or not os.path.isdir(desktop):
+    desktop = os.path.expanduser("~/Desktop")
+os.makedirs(desktop, exist_ok=True)
+safe = "".join(c if c.isalnum() or c in " ._-" else "_" for c in name).strip() or "instance"
+out = os.path.join(desktop, safe + ".desktop")
+content = ("[Desktop Entry]\nType=Application\nName=" + name + "\n"
+           "Comment=Minecraft instance (Prism Launcher)\n"
+           "Exec=prismlauncher --launch \"" + instid + "\"\n"
+           "Terminal=false\nCategories=Game;\n")
+open(out, "w", encoding="utf-8").write(content)
+os.chmod(out, 0o755)
+print(out)
+PYEOF
+}
+
+instance_menu() { # $1 dir, $2 name — opened with TAB on an instance
+  local pick opts=() res
+  while true; do
+    opts=("Launch")
+    inst_running "$1" && opts+=("Kill")
+    opts+=("Edit" "Change Group" "Folder" "Export" "Copy" "Delete" "Create Shortcut")
+    pick=$(printf '%s\n' "${opts[@]}" | gum choose --header="$2") || return 0
+    case "$pick" in
+      "Launch") launch "$1"; LAST="launched: $2"; return 0 ;;
+      "Kill") res=$(kill_instance "$1" 2>&1); LAST="$res · $2"; return 0 ;;
+      "Edit") edit_menu "$1" "$2" ;;
+      "Change Group") change_group "$1" "$2" ;;
+      "Folder") xdg-open "$INST/$1/minecraft" >/dev/null 2>&1 & LAST="opened folder: $2"; return 0 ;;
+      "Export") export_instance "$1" "$2" ;;
+      "Copy")
+        if res=$(copy_instance "$1" "$2" 2>&1); then LAST="copied $2 → $res"; return 0; fi
+        pause_err "$res"; return 0 ;;
+      "Delete")
+        if gum confirm --default=false "Delete instance '$2'?"; then
+          rm -rf -- "$INST/$1"; LAST="deleted: $2"
+        else
+          LAST="delete cancelled: $2"
+        fi
+        return 0 ;;
+      "Create Shortcut")
+        if res=$(create_shortcut "$1" "$2" 2>&1); then LAST="shortcut: $res"; return 0; fi
+        pause_err "$res"; return 0 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
 resolve() {
   local q
   q=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -958,9 +1441,9 @@ if [ $# -ge 1 ]; then
 fi
 
 while true; do
-  hdr="$LOGO"$'\n'"${LAST:+> $LAST$'\n'}ENTER launch · C-l log · C-o folder · C-e edit · C-d delete · ESC quit"
+  hdr="$LOGO"$'\n'"${LAST:+> $LAST$'\n'}ENTER launch · TAB actions · C-l log · C-o folder · C-e edit · C-d delete · ESC quit"
   out=$(menu_rows | fzf --ansi --delimiter=$'\t' --with-nth=1 --reverse --no-mouse \
-        --prompt='prism> ' --header="$hdr" --expect=ctrl-l,ctrl-o,ctrl-e,ctrl-d,esc)
+        --prompt='prism> ' --header="$hdr" --expect=tab,ctrl-l,ctrl-o,ctrl-e,ctrl-d,esc)
   key=$(printf '%s\n' "$out" | sed -n '1p')
   sel=$(printf '%s\n' "$out" | sed -n '2p')
   [ -n "$sel" ] || exit 0
@@ -974,6 +1457,7 @@ while true; do
     */*|"") echo "prism-tui: bad selection" >&2; exit 1 ;;
   esac
   case "$key" in
+    tab) instance_menu "$dir" "$name"; continue ;;
     ctrl-o) xdg-open "$INST/$dir/minecraft" >/dev/null 2>&1 & LAST="opened folder: $name" ;;
     ctrl-e) "${EDITOR:-vi}" "$INST/$dir/instance.cfg"; LAST="edited: $name" ;;
     ctrl-l) view_log "$dir" "$name"; LAST="viewed log: $name" ;;
