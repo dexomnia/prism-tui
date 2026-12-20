@@ -4,6 +4,11 @@ All notable changes to prism-tui are listed here.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-20
+
+### Changed
+- Menu header now shows the Prism Launcher logo beside the block-letter `prism-tui` wordmark.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added
